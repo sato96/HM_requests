@@ -5,6 +5,16 @@ import paho.mqtt.client as mqtt
 import json
 import asyncio
 
+_HTTP = ("http", "https")
+
+
+def _as_text(payload):
+    """dict/list -> JSON; str/bytes invariati; None -> None"""
+    if payload is None or isinstance(payload, (str, bytes)):
+        return payload
+    return json.dumps(payload)
+
+
 class MyResponse:
     def __init__(self, status_code, content, text = "", headers=None, protocol=None):
         self.status_code = status_code  # Codice di stato (es. HTTP/CoAP)
@@ -14,19 +24,40 @@ class MyResponse:
         self.text = text or str(content)
 
     def json(self):
+        if isinstance(self.content, (dict, list)):      # MQTT: il contenuto e' gia' un oggetto
+            return self.content
         try:
             return json.loads(self.content)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, TypeError):
             return None
 
 
 class Request:
+    """API simile a `requests`.
+
+    Retrocompatibile. Novita':
+      - supporto `https` (prima sollevava ValueError)
+      - `Request.patch(...)` per HTTP
+      - `Request.default_timeout` (default None = comportamento storico, nessun timeout). Un `timeout=`
+        passato alla singola chiamata ha sempre la precedenza.
+      - MQTT: payload dict serializzato in JSON, porta di default 1883, compatibile con paho-mqtt 2.x,
+        attende la consegna; `MyResponse.json()` funziona anche per MQTT.
+      - CoAP: payload dict serializzato in JSON.
+    """
+    default_timeout = None
+
+    @staticmethod
+    def _with_timeout(kwargs):
+        if Request.default_timeout is not None:
+            kwargs.setdefault("timeout", Request.default_timeout)
+        return kwargs
+
     @staticmethod
     def post(url, payload=None, **kwargs):
         method = "POST"
         protocol = urlparse(url).scheme
-        if  protocol == "http":
-            return Request._http_request(method, url, json=payload, **kwargs)
+        if protocol in _HTTP:
+            return Request._http_request(method, url, json=payload, **Request._with_timeout(kwargs))
         elif protocol == "coap":
             return asyncio.run(Request._coap_request(method, url, payload))
         elif protocol == "mqtt":
@@ -39,10 +70,9 @@ class Request:
     def get(url, **kwargs):
         method = "GET"
         protocol = urlparse(url).scheme
-        if  protocol == "http":
-            return Request._http_request(method, url, **kwargs)
+        if protocol in _HTTP:
+            return Request._http_request(method, url, **Request._with_timeout(kwargs))
         elif protocol == "coap":
-            import asyncio
             return asyncio.run(Request._coap_request(method, url))
         else:
             raise ValueError(f"Protocol {protocol} not supported.")
@@ -51,10 +81,9 @@ class Request:
     def delete(url, **kwargs):
         method = "DELETE"
         protocol = urlparse(url).scheme
-        if  protocol == "http":
-            return Request._http_request(method, url,  **kwargs)
+        if protocol in _HTTP:
+            return Request._http_request(method, url, **Request._with_timeout(kwargs))
         elif protocol == "coap":
-            import asyncio
             return asyncio.run(Request._coap_request(method, url))
         else:
             raise ValueError(f"Protocol {protocol} not supported.")
@@ -63,13 +92,19 @@ class Request:
     def put(url, payload=None, **kwargs):
         method = "PUT"
         protocol = urlparse(url).scheme
-        if protocol == "http":
-            return Request._http_request(method, url, json=payload, **kwargs)
+        if protocol in _HTTP:
+            return Request._http_request(method, url, json=payload, **Request._with_timeout(kwargs))
         elif protocol == "coap":
-            import asyncio
             return asyncio.run(Request._coap_request(method, url, payload))
         else:
             raise ValueError(f"Protocol {protocol} not supported.")
+
+    @staticmethod
+    def patch(url, payload=None, **kwargs):
+        protocol = urlparse(url).scheme
+        if protocol in _HTTP:
+            return Request._http_request("PATCH", url, json=payload, **Request._with_timeout(kwargs))
+        raise ValueError(f"Protocol {protocol} not supported for PATCH.")
 
     @staticmethod
     def _http_request(method, url, **kwargs):
@@ -93,7 +128,10 @@ class Request:
         protocol = await Context.create_client_context()
 
         # Costruisci il messaggio CoAP
-        request = Message(code=code_map[method], uri=url, payload=payload.encode() if payload else "")
+        payload = _as_text(payload)
+        if isinstance(payload, str):
+            payload = payload.encode()
+        request = Message(code=code_map[method], uri=url, payload=payload or b"")
 
         # Invia e ricevi risposta
         response = await protocol.request(request).response
@@ -135,33 +173,46 @@ class Request:
         )
 
     @staticmethod
-    def _mqtt_request(method, url,topic, payload):
+    def _mqtt_client():
+        # paho-mqtt >= 2.0 richiede la callback API version; 1.x non la conosce
+        try:
+            return mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+        except AttributeError:
+            return mqtt.Client()
+
+    @staticmethod
+    def _mqtt_request(method, url, topic, payload):
         # Pubblicazione del messaggio MQTT
         response = {}
         try:
             if method == "POST":
-                client = mqtt.Client()
-                client.connect(urlparse(url).hostname, urlparse(url).port)
+                parsed = urlparse(url)
+                client = Request._mqtt_client()
+                client.connect(parsed.hostname, parsed.port or 1883)
                 client.loop_start()
-                # Pubblica il JSON come stringa
-                result, mid = client.publish(topic, payload, 2)
-                if result == mqtt.MQTT_ERR_SUCCESS:
-                    response["status_code"] = 200
-                    response["content"] = {"status": "ok", "response": "sent"}
-                elif result == mqtt.MQTT_ERR_NO_CONN:
-                    response["status_code"] = 503
-                    response["content"] = {"status": "ko", "response": "error"}
-                else:
-                    response["status_code"] = 500
-                    response["content"] = {"status": "ko", "response": "error"}
-                client.loop_stop()
-                client.disconnect()
+                try:
+                    info = client.publish(topic, _as_text(payload), 2)
+                    result = info.rc
+                    if result == mqtt.MQTT_ERR_SUCCESS:
+                        info.wait_for_publish(timeout=5)       # non chiudere prima della consegna
+                        response["status_code"] = 200
+                        response["content"] = {"status": "ok", "response": "sent"}
+                    elif result == mqtt.MQTT_ERR_NO_CONN:
+                        response["status_code"] = 503
+                        response["content"] = {"status": "ko", "response": "error"}
+                    else:
+                        response["status_code"] = 500
+                        response["content"] = {"status": "ko", "response": "error"}
+                finally:
+                    client.loop_stop()
+                    client.disconnect()
         except Exception as e:
             response["status_code"] = 500
             response["content"] = {"status": "ko", "response": "error"}
+        content = response.get("content", {"status": "ko", "response": "error"})
         return MyResponse(
             status_code=response.get("status_code", 500),  # Default: timeout o errore
-            content=response.get("content", {"status": "ko", "response": "error"}),
-            text = str(response.get("content", {"status": "ko", "response": "error"})),
+            content=content,
+            text = json.dumps(content),                   # prima str(dict) (non JSON valido)
             protocol="mqtt"
         )
